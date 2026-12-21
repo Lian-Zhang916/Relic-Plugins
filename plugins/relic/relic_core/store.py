@@ -1018,9 +1018,17 @@ class Store:
 
     @contextlib.contextmanager
     def db(self):
+        sync = os.getenv("RELIC_DB_SYNC")
+        if sync not in (None, "off", "normal"):
+            raise ValueError("RELIC_DB_SYNC must be unset, 'off', or 'normal'; got %r" % sync)
         conn = sqlite3.connect(self.path, timeout=10)
         conn.execute("PRAGMA busy_timeout=10000")
         try:
+            if sync is not None:
+                conn.execute("PRAGMA synchronous=" + sync)
+                # Keep SQLite's automatic checkpoints, but skip the one on each last close (Python 3.12+).
+                if hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+                    conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             with conn:
                 yield conn
         finally:
@@ -4253,7 +4261,7 @@ class Store:
         return not reasons, reasons
 
     # ---------------- [Alpha rules] one gate for tools and Reply ----------------
-    def _alpha_results(self, org, member, tool, data, cwd, last_edit, deadline):
+    def _alpha_results(self, org, member, tool, data, cwd, last_edit):
         """One result per covered check in book order. Only check programs run concurrently."""
         role = org["members"][member].get("role", "")
         results, programs, jobs = [], [], []
@@ -4292,7 +4300,7 @@ class Store:
                     fallback = "deny" if isinstance(rule, dict) and rule.get("on_error") == "deny" else "allow"
                     row.update(error="invalid", detail=str(error)[:300], decision=fallback)
                 results.append(row)
-        for (row, rule), answer in zip(programs, checker.run_many(jobs, deadline=deadline)):
+        for (row, rule), answer in zip(programs, checker.run_many(jobs)):
             if "error" in answer:
                 row.update(error=answer["error"], detail=answer.get("detail", "")[:300],
                            decision=rule.get("on_error", "allow"))
@@ -4309,7 +4317,6 @@ class Store:
         return org, member
 
     def _alpha_gate(self, actor, raw_tool, raw_input, cwd=None, continuing=False):
-        deadline = time.monotonic() + 10  # reserve time for hook startup, process cleanup, the store and delivery
         org, member = self.experiment_seat(actor)
         oid = org["id"]
         tool, data = normalize(raw_tool, raw_input)
@@ -4319,7 +4326,7 @@ class Store:
             where, args = self._activity_scope(db, oid, member)
             last_edit, edits = db.execute("SELECT MAX(at), COUNT(*) FROM activity WHERE " + where +
                                          " AND kind='edit' AND failed=0", args).fetchone()
-        results = [] if is_relic_tool(tool) else self._alpha_results(org, member, tool, data, cwd, last_edit, deadline)
+        results = [] if is_relic_tool(tool) else self._alpha_results(org, member, tool, data, cwd, last_edit)
         draws, selected = {}, []
         for row in results:
             pid = row["id"]

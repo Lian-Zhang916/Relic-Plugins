@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -160,6 +161,14 @@ class AlphaRegressions(unittest.TestCase):
         episode = org["episodes"][org["members"]["worker"]["turn_episode"]]
         self.assertIn("CONFLICT", " ".join(episode["friction"]))
 
+    def test_session_start_preserves_skill_path(self):
+        path = str(Path(os.environ["RELIC_HOME"]) / "member folder" / "relic-skill.md")
+        os.environ.update(RELIC_ALPHA_RULES="1", RELIC_SKILL_FILE=path, RELIC_ORG=self.oid, RELIC_MEMBER="worker")
+        for mode in ("0", "1"):
+            os.environ["RELIC_ALPHA"] = mode
+            out = hook.respond({"hook_event_name": "SessionStart", "session_id": WORKER}, self.store)
+            self.assertIn(path, out["hookSpecificOutput"]["additionalContext"])
+
     def test_alpha_endpoints_check_compliance_and_render_the_same_book(self):
         p = self.install("deny", "weak")
         self.assertEqual(p["alpha"], 0)
@@ -202,6 +211,26 @@ class AlphaRegressions(unittest.TestCase):
             self.assertEqual(len(trial.events(self.oid, ["protocol.violated"])), 2)
             self.assertEqual(len(trial.events(self.oid, ["protocol.complied"])), 2)
 
+    def test_away_refusal_still_checks_question(self):
+        self.install("deny", "weak", rules=[{"effect": "deny", "tools": ["AskUserQuestion"]}])
+        os.environ["RELIC_PRESENCE"] = "away"
+        out = hook.respond({"hook_event_name": "PreToolUse", "session_id": WORKER,
+                            "tool_name": "AskUserQuestion"}, self.store)
+        self.assertIn("away", out["hookSpecificOutput"]["permissionDecisionReason"])
+        [event] = self.store.events(self.oid, ["protocol.violated"])
+        self.assertFalse(event["body"]["blocked"])
+
+    def test_queued_checks_keep_their_individual_timeout(self):
+        import time
+        rule = dict(effect="check", tools=["Bash"],
+                    code="def check(call):\n    return dict(decision=call['input']['command'], reason='review')",
+                    examples=[dict(call=dict(tool="Bash", input=dict(command=d)), expect=d) for d in ("allow", "deny")])
+        self.install("check", "weak", rules=[rule] * 5, summary_for_person="Review commands.")
+        with patch("relic_core.checker.time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + 11
+            self.assertTrue(self.store.gate(WORKER, "Bash", {"command": "deny"})[0])
+        self.assertEqual(len(self.store.events(self.oid, ["protocol.violated"])), 5)
+
     def test_alpha_one_records_violations_after_the_reply_rewrite_limit(self):
         self.install("deny", rules=[{"effect": "deny", "tools": ["Reply"], "input_contains": ["unverified"]}])
         allowed = [self.store.check_reply(WORKER, "unverified", continuing=attempt > 0)[0]
@@ -219,9 +248,107 @@ class AlphaRegressions(unittest.TestCase):
         self.assertIn(alpha.FIXED, alpha.skill(skill, testing=True))
         for frozen in ("0", "1"):
             env = dict(os.environ, RELIC_ALPHA_RULES="1", RELIC_FROZEN=frozen)
-            probe = subprocess.run([sys.executable, "-c", "from relic_core.api import TOOLS"], cwd=ROOT,
+            probe = subprocess.run([sys.executable, "-c", "from relic_core.api import TOOLS; "
+                                    "print(next(t['description'] for t in TOOLS if t['name'] == 'inbox'))"], cwd=ROOT,
                                    env=env, capture_output=True, text=True)
             self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertIn("Messages arrive automatically after your next tool call", probe.stdout)
+            self.assertNotIn("check status", probe.stdout)
+
+    def test_short_skill_preserves_rule_text_at_both_alpha_endpoints(self):
+        skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
+        os.environ["RELIC_ALPHA_RULES"] = "1"
+        for frozen in ("0", "1"):
+            with self.subTest(frozen=frozen):
+                os.environ.update(RELIC_FROZEN=frozen, RELIC_ALPHA="0")
+                short = alpha.skill(skill)
+                os.environ["RELIC_ALPHA"] = "1"
+                self.assertEqual(alpha.skill(skill), short)
+                self.assertLessEqual(len(short), 16000)
+                for tool in ("create", "join", "group", "panel", "slack", "trajectory", "research"):
+                    self.assertNotRegex(short, r"`" + tool + r"(?:`| )")
+
+                full = skill
+                for old, new in alpha.SKILL_LEARN + (alpha.SKILL_FREEZE if frozen == "1" else ()):
+                    full = alpha.replace_once(full, old, new)
+                for line in short.splitlines():
+                    self.assertIn(line.removeprefix("- "), full)
+                episode = full.index("## Episodes, reflection, protocols")
+                check = full.index("## Rules with a check program")
+                above = full.index("## Organizations above and below")
+                self.assertIn(full[check:above].rstrip(), short)
+                self.assertIn(full[episode:full.index("- **Pauses end;", episode)], short)
+                self.assertIn(full[full.index("Ask the person a question once", episode):check], short)
+
+    def test_short_skill_rejects_changed_markers(self):
+        skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
+        for old in ("## Working as a member", "- With auto-wake on"):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "[Rr]elic skill"):
+                alpha.skill(skill.replace(old, "Changed"), testing=False)
+
+    def test_empty_inbox_text_only_changes_in_alpha_format(self):
+        from relic_core.api import inbox
+        released = inbox(self.store, WORKER)
+        self.assertEqual(released["text"], "No unread messages. An empty inbox is not an empty task list: check status.")
+        os.environ["RELIC_ALPHA_RULES"] = "1"
+        experiment = inbox(self.store, WORKER)
+        self.assertEqual(experiment.pop("text"), "No unread messages. Messages arrive automatically after your next "
+                         "tool call; use inbox to wait or reread.")
+        released.pop("text")
+        self.assertEqual(experiment, released)
+
+    def test_db_sync_unset_keeps_default_and_checkpoints_on_last_close(self):
+        wal = self.store.path.with_name(self.store.path.name + "-wal")
+        with sqlite3.connect(":memory:") as native:
+            default = native.execute("PRAGMA synchronous").fetchone()
+        for _ in range(2):
+            with self.store.db() as db:
+                self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), default)
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                db.execute("INSERT INTO turn_notes(actor) VALUES (?)", (WORKER,))
+                db.commit()
+                self.assertGreater(wal.stat().st_size, 0)
+            self.assertFalse(wal.exists())
+
+    def test_db_sync_modes(self):
+        wal = self.store.path.with_name(self.store.path.name + "-wal")
+        for mode, expected in (("off", 0), ("normal", 1)):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"RELIC_DB_SYNC": mode}):
+                for _ in range(2):
+                    with self.store.db() as db:
+                        self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (expected,))
+                        db.execute("INSERT INTO turn_notes(actor) VALUES (?)", (WORKER,))
+                    if hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+                        self.assertGreater(wal.stat().st_size, 0)
+        with patch.dict(os.environ, {"RELIC_DB_SYNC": "invalid"}), self.assertRaisesRegex(ValueError, "RELIC_DB_SYNC"):
+            with self.store.db():
+                self.fail("Unknown synchronous mode accepted")
+
+    def test_db_sync_concurrent_processes_preserve_all_writes(self):
+        writer = """
+import sys
+from relic_core.store import Store
+
+store = Store()
+sys.stdin.readline()
+for n in range(40):
+    with store.db() as db:
+        db.execute("INSERT INTO turn_notes(actor, text) VALUES (?, ?)", (sys.argv[1], str(n)))
+"""
+        for mode in ("off", "normal"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"RELIC_DB_SYNC": mode}):
+                with subprocess.Popen([sys.executable, "-c", writer, mode + "-a"], cwd=ROOT,
+                                      stdin=subprocess.PIPE) as a, subprocess.Popen(
+                    [sys.executable, "-c", writer, mode + "-b"], cwd=ROOT, stdin=subprocess.PIPE
+                ) as b:
+                    for process in (a, b):
+                        process.stdin.close()
+                    for process in (a, b):
+                        self.assertEqual(process.wait(timeout=20), 0)
+                with self.store.db() as db:
+                    rows = db.execute("SELECT actor, text FROM turn_notes WHERE actor IN (?, ?)",
+                                      (mode + "-a", mode + "-b")).fetchall()
+                self.assertCountEqual(rows, [(mode + suffix, str(n)) for suffix in ("-a", "-b") for n in range(40)])
 
 
 if __name__ == "__main__":

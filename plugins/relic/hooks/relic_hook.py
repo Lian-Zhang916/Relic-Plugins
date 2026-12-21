@@ -346,7 +346,6 @@ def respond(event, store):
         if alpha.on():
             if not (skill or "").strip():
                 raise OrgError("RELIC_ALPHA_RULES=1 is supported only through OrgBench. RELIC_SKILL_FILE is required.")
-            skill = Path(skill).name
         org_id, member, role = os.getenv("RELIC_ORG"), os.getenv("RELIC_MEMBER"), os.getenv("RELIC_ROLE", "")
         if alpha.on() and org_id and member:
             if member not in store.get(org_id)["members"]:
@@ -418,6 +417,8 @@ def respond(event, store):
                                            "updatedInput": updated}}
         away = away_status(store, actor, event) if tool in ASKING_TOOLS else None
         if away:
+            if alpha.on():
+                store.gate(actor, tool, tool_input, cwd=event.get("cwd"))
             return {"hookSpecificOutput": {"hookEventName": name, "permissionDecision": "deny",
                                            "permissionDecisionReason": away_refusal(away)}}
         allowed, reasons = store.gate(actor, tool, tool_input, cwd=event.get("cwd"))

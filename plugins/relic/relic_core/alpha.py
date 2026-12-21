@@ -255,6 +255,57 @@ cannot carry the lesson.
 )
 
 
+SKILL_HEADINGS = (
+    "# Relic organizations",
+    "## Two ways to run an organization",
+    "## Working as a member",
+    "## Keep-going (持续推进)",
+    "## Episodes, reflection, protocols",
+    "## Rules with a check program (effect `check`)",
+    "## Organizations above and below",
+    "## One session, several seats",
+    "## Subgroups, the cabinet and approvals (`group` tool)",
+    "## Members on different harnesses (Claude Code and Codex)",
+    "## Chat members (a Claude chat, a ChatGPT chat)",
+    "## Reading another member's trajectory and memory",
+    "## The person's Slack (`slack` tool)",
+    "## Research projects (`research` tool)",
+    "## The Relic App",
+)
+
+
+def skill_passage(text, start, end):
+    """Keep or drop a passage by its unique start and the next boundary."""
+    if text.count(start) == 1:
+        rest = start + text.split(start, 1)[1]
+        boundary = rest.find(end, len(start))
+        if boundary >= 0:
+            return rest[:boundary]
+    raise ValueError("Expected Relic skill passage from %r to %r" % (start, end))
+
+
+def short_skill(text):
+    _, *parts = re.split(r"^(#{1,2} .+)$", text, flags=re.MULTILINE)
+    if tuple(parts[::2]) != SKILL_HEADINGS:
+        raise ValueError("Unexpected Relic skill headings")
+    sections = dict(zip(parts[::2], parts[1::2]))
+    intro, _, member, drive, episode, check, hierarchy, _, _, harness, *_ = SKILL_HEADINGS
+    sections[intro] = replace_once(
+        sections[intro], skill_passage(sections[intro], "\nAll tools are ", "Your identity is attached"), "\n")
+    working = sections[member]
+    working = replace_once(working, skill_passage(working, "- With auto-wake on", "- When you need the answer"), "")
+    working = replace_once(working, "An empty inbox is not an empty task list: check `status`. ", "")
+    # These parts of the mixed sections still describe tools and rules used by the single team.
+    sections[member] = working.rstrip() + "\n" + skill_passage(
+        sections[drive], "- When you finish a step,", "- When nobody") + "\n"
+    sections[episode] = replace_once(
+        sections[episode], skill_passage(sections[episode], "- **Pauses end;", "Ask the person a question once"), "- ")
+    sections[check] = sections[check].rstrip() + "\n\n" + skill_passage(
+        sections[hierarchy], "- A protocol binds its own organization only.", "- You follow the protocols") + skill_passage(
+        sections[harness], "- **One rule vocabulary.**", "- **Turnover across harnesses.**") + "\n"
+    return "".join(heading + sections[heading] for heading in (intro, member, episode, check))
+
+
 def skill(text, testing=None):
     """Transform the installed skill for OrgBench's Read tool. Never edit the installation."""
     if testing is None:
@@ -266,7 +317,7 @@ def skill(text, testing=None):
     if testing:
         for old, new in SKILL_FREEZE:
             text = replace_once(text, old, new)
-    return text
+    return short_skill(text)
 
 
 def tool_description(text):

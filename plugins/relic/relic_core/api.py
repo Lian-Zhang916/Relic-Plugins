@@ -20,6 +20,7 @@ SEAT = {"type": "string", "description": "An organization you hold a seat in, by
                                          "member (default: your main seat)."}
 ACTOR = {"type": "string", "description": "Filled in automatically by the Relic hook. Leave it out."}
 MAX_WAIT = 600  # seconds an inbox call may wait for a reply (Codex: tool_timeout_sec in codex.mcp.json is above it)
+ALPHA_INBOX = "Messages arrive automatically after your next tool call; use inbox to wait or reread."
 
 
 def max_wait():
@@ -294,6 +295,9 @@ if alpha.on():
                 entry["description"] = alpha.replace_once(entry["description"], " reflection due,", "")
         elif entry["name"] == "review":
             entry["description"] = alpha.replace_once(entry["description"], "Calls strong protocols", "Calls protocols")
+        elif entry["name"] == "inbox":
+            entry["description"] = alpha.replace_once(
+                entry["description"], "; an empty inbox is not an empty task list: check status.", ". " + ALPHA_INBOX)
         elif entry["name"] == "protocol":
             fields.pop("inherit")
             fields.pop("downward")
@@ -397,6 +401,8 @@ def inbox(store, actor, wait=0, poll=2.0, sleep=time.sleep, clock=time.time, mes
                   owner=member) for org, member, _ in store.seats_of(actor) for t in org["tasks"].values()
              if t["owner"] == member and t["status"] not in ("done", "dropped")]
     text = "No unread messages. An empty inbox is not an empty task list: check status."
+    if alpha.on():
+        text = "No unread messages. " + ALPHA_INBOX
     if tasks:
         text += "\nYour open assigned tasks:\n" + "\n".join(
             "- %s: %s [%s] — %s (%s)" % (t["id"], t["title"], t["status"], t["org_name"], t["org_id"]) for t in tasks)
