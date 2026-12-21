@@ -31,6 +31,15 @@
   it, has changed.
   - **翻聊天时恰好来了新消息，不再被拉回去。** 以前每次重画聊天，App 都把正在读的那条放回原位，哪怕它根本没动过。刚开始的滚动
     就这样被撤销：往聊天开头跳，可能又回到原来的地方。现在只有这一条或它上面的内容变了，才会放回去。
+- **A fast turn of the wheel moves a chat as far as it should.** A message drawn for the first time turns out higher or
+  lower than the room kept for it, and the App moves the view along so that the text stays where it is. While the wheel was
+  still turning, each of these moves also went back to where the first one had been. In a chat with many short messages in
+  a row, thirty fast notches up moved the text by next to nothing. Such messages now get the room they need from the start,
+  so turning slowly no longer makes the text jump either. A long message above no longer throws the chat back by several
+  hundred pixels when its text is drawn.
+  - **转滚轮往上翻，转多少就走多少。** 消息第一次画出来时，高度和预留的不一样，App 会把视图跟着挪一下，让文字不动。以前滚轮还在转的
+    时候，每挪一次都会退回第一次挪到的地方：连着很多条短消息的聊天里，快速往上转三十格，文字几乎不动。现在这类消息一开始就按实际高度
+    留位置，慢慢转也不再一跳一跳。翻到很长的消息时，聊天也不会再往回跳几百像素。
 - **The right panel always shows the organization that is open.** Someone who opened an organization and at once clicked
   one of its members kept the panel of the organization before, or an empty one, until something in the new organization
   changed. The panel is drawn after the chat, and the second click dropped that drawing for good. It is now drawn once the
@@ -85,6 +94,14 @@
   - **大组织打开更快。** 以前显示一页聊天，要把最近 5000 条消息的正文全部读出来；取组织概况时，还要把每条已读记录都过一遍。
     现在只读要显示的那几条的正文，已读记录合在一起数。42 个成员、6500 条消息的组织，概况从 0.56 秒降到约 0.12 秒，群聊从 71
     毫秒降到 54 毫秒。
+- **A small screen in the computer no longer passes for a person.** A full-screen window in front counts as somebody at
+  the computer, as with a film or a game. The little screen on a graphics card, a cooler or a case is always filled by its
+  own program, though. While that window was in front, Relic took you for being there however long you had been away, and
+  members waited for you instead of going on. A full-screen window on a second screen with fewer than 900 pixels on its
+  short side no longer counts. The main screen, a normal second screen and the games Relic knows count as before.
+  - **机箱里的小屏不再被当成有人在。** 前台是全屏窗口时，Relic 认为你在电脑前，比如在看片、玩游戏。但是显卡、散热器或机箱上的小屏，
+    一直被它自己的程序占满。那个窗口在前台时，不管你离开多久，Relic 都认为你还在，成员就一直等你，不会自己接着干。现在，副屏短边
+    不到 900 像素时，上面的全屏窗口不再算数；主屏、正常大小的副屏，还有 Relic 认识的游戏，都和以前一样。
 - **Relic tells you when a desktop member waits for you.** When a member's session in the Claude desktop app stopped on
   an approval or a question, Relic took it for one that could take a prompt, wrote the next wake-up in behind the prompt
   and told nobody. Now it counts as busy: messages to it are queued, and once it has waited a minute you get one message
