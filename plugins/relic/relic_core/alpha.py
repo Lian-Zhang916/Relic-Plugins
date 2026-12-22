@@ -136,7 +136,8 @@ CHOICE = ("Every protocol has text, checks and a probability of blocking a viola
           "Weak and strong differ only in where alpha starts. "
           "At alpha 0 the check runs on every covered call and records each violation, but blocks nothing, "
           "and the member sees nothing. "
-          "At alpha 1 every violation is blocked, the member reads the rule's reason, and the call has to be done another way.")
+          "At alpha 1 every violation is blocked and the member reads the rule's reason; "
+          "the call has to be done another way, or, for a review rule, made again once another member approves it.")
 RELIC_PREREQUISITES = "Successful Relic tool calls can satisfy a `require_before` prerequisite."
 PREREQUISITE_WINDOW = ('A require_before prerequisite needs a successful call with no later successful edit in this '
                        'task by default (before.since "edit"), while with before.since "task" one successful call '
@@ -187,6 +188,10 @@ SKILL_LEARN = (
     ("`deny` blocks the call; the member reads `reason`", "`deny` marks a violation. If blocked, the member reads `reason`"),
     ("`review` works like `require_review`: the member gets a review request",
      "`review` works like `require_review`: if blocked for review, the member gets a review request"),
+    ("""`Bash` for shell commands, `Edit` for
+  file changes and Codex patches""",
+     """`Bash` for shell commands, `Write` for whole-file writes (such as `write_file`),
+  and `Edit` for edits and Codex patches"""),
     ("the member's latest 20 tool calls in this organization", "the member's latest 20 non-Relic tool calls in this task"),
     ("its latest edit here (or null); `now` / `now_ts`.",
      "its latest successful edit in this task (or null); `now` / `now_ts`.\n  " + BASH_SUMMARY),

@@ -856,6 +856,10 @@ def validate_rules(rules):
             raise OrgError("Each rule needs tool name patterns, e.g. [\"Bash\"] or [\"Edit\", \"Write\"].")
         named = [t for t in tools if is_relic_tool(t) or relic_only(t)]
         if named:
+            if alpha.on():
+                raise OrgError("Rules cannot cover Relic's own tools. Put the expectation in the protocol's guidance, "
+                               "or make a Relic tool call the prerequisite of a require_before rule, "
+                               'e.g. before: {"tools": ["message"]}.')
             raise OrgError(RELIC_TOOLS_REFUSED % ", ".join(named))
         if REPLY in tools:
             if tools != [REPLY]:
@@ -920,14 +924,15 @@ def _contains(needles, tool_input):
 def _matches_before(before, tool, tool_input, relic_prefix="", recorded_kind=None):
     patterns = before["tools"]
     if alpha.on():
-        # Use the book's explicit names. Relic activity did not used to count for wildcard prerequisites.
-        named = [(pattern, _alpha_relic_name(pattern, relic_prefix)) for pattern in patterns]
+        # Explicit names can use the book's learning prefix or the current run's prefix.
+        named = [(pattern, _alpha_relic_name(pattern, relic_prefix) or _alpha_relic_name(pattern))
+                 for pattern in patterns]
         if recorded_kind == "relic":
-            # Ownership is recorded at call time, and Relic's short names have distinct suffixes.
-            return (any(name and tool.endswith(name) for _, name in named)
+            # Ownership is recorded at call time. Match wildcards against the recorded spelling.
+            return (any(fnmatch.fnmatchcase(tool, pattern) or (name and tool.endswith(name))
+                        for pattern, name in named)
                     and _contains(before.get("input_contains", []), tool_input))
-        # A foreign tool with the same short name cannot satisfy a prerequisite that explicitly names Relic.
-        patterns = [pattern for pattern, name in named if name is None]
+        patterns = [pattern for pattern, name in named if name is None and not relic_only(pattern)]
     return _tool_matches(patterns, tool) and _contains(before.get("input_contains", []), tool_input)
 
 
@@ -2715,6 +2720,20 @@ class Store:
         expected, and the code's sha256 is recorded. A protocol with a check rule needs summary_for_person in the
         person's language. Raises OrgError naming what to fix. Runs programs: call it outside a write transaction."""
         validate_rules(rules)
+        if alpha.on():
+            # Validate recordability for proposals without reinterpreting transferred books.
+            relic_names = tuple(prefix + tool for prefix in (*_alpha_relic_prefixes(), "")
+                                for tool in RELIC_TOOLS if prefix + tool not in ORGBENCH_ALIASES)
+            for rule in rules:
+                if rule["effect"] != "require_before":
+                    continue
+                patterns = rule["before"]["tools"]
+                if all(p == REPLY or (relic_only(p) and not any(fnmatch.fnmatchcase(n, p) for n in relic_names))
+                       for p in patterns):
+                    raise OrgError("Relic cannot record a successful call for before.tools %s: Reply is an end-of-turn "
+                                   "reply, and a Relic-only pattern must match a recordable Relic tool. "
+                                   'Write before.tools ["message"] for team messages or ["Bash"] for shell commands.'
+                                   % ", ".join(patterns))
         if not any(rule["effect"] == "check" for rule in rules):
             return rules, (summary.strip() if isinstance(summary, str) and summary.strip() else None)
         summary = person_summary(summary)
@@ -4434,8 +4453,9 @@ class Store:
                 if row["blocked"]:
                     selected.append(row)
 
+        denied = [row for row in selected if row["decision"] == "deny"]
         reasons, approved, rid = [], None, None
-        if selected and tool != REPLY and all(row["decision"] == "review" for row in selected):
+        if selected and not denied and tool != REPLY:
             binding = [[r["id"], r["version"], r["rule"]] for r in selected]
             action = {"tool": raw_tool, "input": raw_input, "cwd": cwd, "paths": path_rules.records(_paths_of(data), cwd)}
             # BEGIN IMMEDIATE precedes both the lookup and the change to used. No stale reads or partial grants.
@@ -4456,7 +4476,7 @@ class Store:
                                                   org.get("task_started_at"))
                 reasons.append(way_past(rid, asked))
         if not approved:
-            for row in selected:
+            for row in denied or selected:
                 p = org["protocols"][row["id"]]
                 why = row.get("reason") or p["guidance"]
                 reasons.append("%s %s: %s" % (p["id"], p["title"], why))

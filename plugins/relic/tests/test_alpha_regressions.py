@@ -343,6 +343,62 @@ class AlphaRegressions(unittest.TestCase):
                     self.assertEqual(review["why"], "Actual gate.")
                     self.assertEqual(review["protocols"], [enforcing["id"]])
 
+    def test_alpha_blocking_deny_takes_precedence_over_review(self):
+        self.install("deny", rules=[
+            {"effect": "require_review", "tools": ["Bash"], "reason": "Wait for approval."},
+            {"effect": "deny", "tools": ["Bash"], "reason": "Use the release pipeline."},
+        ])
+        out = hook.respond({"hook_event_name": "PreToolUse", "session_id": WORKER,
+                            "tool_name": "Bash", "tool_input": CALL}, self.store)
+        decision = out["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertIn("Use the release pipeline.", decision["permissionDecisionReason"])
+        self.assertNotIn("approval", decision["permissionDecisionReason"])
+        self.assertEqual(self.store.get(self.oid)["reviews"], {})
+        self.assertEqual(len(self.store.events(self.oid, ["protocol.violated"])), 2)
+
+    def test_alpha_wildcard_prerequisites_match_recorded_relic_calls(self):
+        os.environ.update(RELIC_ALPHA="1", RELIC_TOOL_PREFIX="mcp__relic_org__")
+        for pattern in ("*message*", "mcp__relic_org__*"):
+            with self.subTest(pattern=pattern):
+                self.store.start_orgbench_task(self.oid)
+                path = pattern.replace("*", "_") + ".md"
+                self.install("require_before", rules=[{
+                    "effect": "require_before", "tools": ["Write"], "path_glob": path,
+                    "before": {"tools": [pattern], "input_contains": ["coordinate"]},
+                }])
+                call = {"hook_event_name": "PostToolUse", "session_id": WORKER,
+                        "tool_name": "mcp__relic_org__message", "tool_input": {"body": "Coordinate first."}}
+                write = {"file_path": path}
+                if pattern == "mcp__relic_org__*":
+                    hook.respond(dict(call, tool_name="mcp__other__message"), self.store)
+                    hook.respond(dict(call, tool_name="mcp__relic_org__unknown"), self.store)
+                hook.respond(dict(call, hook_event_name="PostToolUseFailure"), self.store)
+                self.assertFalse(self.store.gate(WORKER, "Write", write)[0])
+                hook.respond(call, self.store)
+                self.assertTrue(self.store.gate(WORKER, "Write", write)[0])
+
+    def test_alpha_proposal_refuses_unrecordable_prerequisite(self):
+        for pattern, reason in (("Reply", "end-of-turn reply"),
+                                ("mcp__relic_org__unknown", "Relic tool")):
+            with self.subTest(pattern=pattern):
+                rule = {"effect": "require_before", "tools": ["Write"], "before": {"tools": [pattern]}}
+                with self.assertRaisesRegex(OrgError, reason + r".*Write before.tools"):
+                    self.install("require_before", rules=[rule])
+        rule["before"]["tools"].append("mcp__other__custom")
+        self.install("require_before", rules=[rule])
+
+    def test_relic_rule_target_error_text_depends_on_alpha_mode(self):
+        rule = {"effect": "deny", "tools": ["message"]}
+        with self.assertRaisesRegex(OrgError, "belongs in a weak protocol"):
+            store.validate_rules([rule])
+        with self.assertRaises(OrgError) as error:
+            self.install("deny", rules=[rule])
+        self.assertEqual(str(error.exception),
+                         "Rules cannot cover Relic's own tools. Put the expectation in the protocol's guidance, "
+                         "or make a Relic tool call the prerequisite of a require_before rule, "
+                         'e.g. before: {"tools": ["message"]}.')
+
     def test_imported_wildcard_keeps_its_prerequisite_meaning_and_hash(self):
         self.install("require_before", rules=[{
             "effect": "require_before", "tools": ["Write"], "before": {"tools": ["mcp__plugin_*"]},
@@ -544,8 +600,8 @@ sentences = (
     "Weak and strong differ only in where alpha starts.",
     "At alpha 0 the check runs on every covered call and records each violation, "
     "but blocks nothing, and the member sees nothing.",
-    "At alpha 1 every violation is blocked, the member reads the rule's reason, "
-    "and the call has to be done another way.",
+    "At alpha 1 every violation is blocked and the member reads the rule's reason; "
+    "the call has to be done another way, or, for a review rule, made again once another member approves it.",
 )
 path.write_text(source.replace(sentences[0], "Old wording."))
 from server import Plugin
@@ -677,6 +733,18 @@ for result in (p, v, detail):
             self.assertIn("Messages arrive automatically after your next tool call", probe.stdout)
             self.assertNotIn("check status", probe.stdout)
 
+    def test_alpha_check_skill_names_write_and_edit(self):
+        skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
+        self.assertEqual(alpha.skill(skill), skill)
+        os.environ["RELIC_ALPHA_RULES"] = "1"
+        for frozen in ("0", "1"):
+            os.environ.update(RELIC_FROZEN=frozen, RELIC_ALPHA="0")
+            rendered = alpha.skill(skill)
+            self.assertIn("`Write` for whole-file writes (such as `write_file`)", rendered)
+            self.assertIn("`Edit` for edits and Codex patches", rendered)
+            os.environ["RELIC_ALPHA"] = "1"
+            self.assertEqual(alpha.skill(skill), rendered)
+
     def test_short_skill_preserves_rule_text_at_both_alpha_endpoints(self):
         skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
         os.environ["RELIC_ALPHA_RULES"] = "1"
@@ -707,7 +775,8 @@ for result in (p, v, detail):
             "Weak and strong differ only in where alpha starts.",
             "At alpha 0 the check runs on every covered call and records each violation, but blocks nothing, "
             "and the member sees nothing.",
-            "At alpha 1 every violation is blocked, the member reads the rule's reason, and the call has to be done another way.",
+            "At alpha 1 every violation is blocked and the member reads the rule's reason; "
+            "the call has to be done another way, or, for a review rule, made again once another member approves it.",
         )
         skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
         os.environ["RELIC_ALPHA_RULES"] = "1"
@@ -722,7 +791,7 @@ for result in (p, v, detail):
         for sentence in sentences:
             self.assertNotIn(sentence, locked)
         frozen_tools = {}
-        for frozen, probability in (("0", "0"), ("1", "0"), ("1", "1")):
+        for frozen, probability in (("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")):
             with self.subTest(frozen=frozen, alpha=probability):
                 os.environ.update(RELIC_FROZEN=frozen, RELIC_ALPHA=probability)
                 probe = subprocess.run([sys.executable, "-c", "import json; from relic_core.api import TOOLS; "
