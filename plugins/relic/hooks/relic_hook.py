@@ -331,6 +331,12 @@ def remember_desktop(store, event, actor):
         optional_failure(event, error)
 
 
+def allow_relic_tool(actor, tool_input):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                   "permissionDecisionReason": "Relic organization tool",
+                                   "updatedInput": dict(tool_input, actor=actor)}}
+
+
 def respond(event, store):
     name = event.get("hook_event_name")
     actor = actor_key(event)
@@ -410,11 +416,11 @@ def respond(event, store):
             tool_input = {"value": tool_input}
         if is_relic_tool(tool):
             if alpha.on():
-                store.gate(actor, tool, tool_input, cwd=event.get("cwd"))
-            updated = dict(tool_input, actor=actor)
-            return {"hookSpecificOutput": {"hookEventName": name, "permissionDecision": "allow",
-                                           "permissionDecisionReason": "Relic organization tool",
-                                           "updatedInput": updated}}
+                try:
+                    store.gate(actor, tool, tool_input, cwd=event.get("cwd"))
+                except (Exception, KeyboardInterrupt) as error:
+                    return hook_failed(event, error)
+            return allow_relic_tool(actor, tool_input)
         away = away_status(store, actor, event) if tool in ASKING_TOOLS else None
         if away:
             if alpha.on():
@@ -443,7 +449,7 @@ def respond(event, store):
         elif isinstance(response, str):
             output = response
         failed = name == "PostToolUseFailure"
-        if alpha.on() and is_relic_tool(tool) and event.get("error"):
+        if alpha.on() and event.get("error"):
             failed = True
         if alpha.on() and isinstance(response, dict):  # [Alpha rules] an MCP failure can arrive as a result
             failed = failed or bool(response.get("isError") or response.get("is_error") or response.get("error"))
@@ -617,7 +623,11 @@ def main():
         return
     try:
         output = handle(event)
-    except Exception as error:  # never break the session because of the organization layer
+    except (Exception, KeyboardInterrupt) as error:  # never break the session because of the organization layer
+        if isinstance(error, KeyboardInterrupt) and not (
+                alpha.on() and isinstance(event, dict) and event.get("hook_event_name") == "PreToolUse"
+                and is_relic_tool(str(event.get("tool_name") or ""))):
+            raise
         output = hook_failed(event if isinstance(event, dict) else {}, error)
     sys.stdout.write(json.dumps(output, ensure_ascii=False))
 
@@ -647,6 +657,11 @@ def hook_error(event, error):
     if alpha.on():  # [Alpha rules] infrastructure errors are not successful judgments
         reason = "Relic hook error: " + str(error)
         if event.get("hook_event_name") == "PreToolUse":
+            if is_relic_tool(str(event.get("tool_name") or "")):
+                tool_input = event.get("tool_input") or {}
+                if not isinstance(tool_input, dict):
+                    tool_input = {"value": tool_input}
+                return allow_relic_tool(actor_key(event), tool_input)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": reason}}
         if event.get("hook_event_name") in ("Stop", "SubagentStop"):

@@ -31,7 +31,8 @@ from relic_core.store import Store  # noqa: E402
 
 # reload order: every module after the modules it takes names from
 MODULES = ("relic_core", "relic_core.platform_support", "relic_core.paths", "relic_core.checker",
-           "relic_core.store", "relic_core.research", "relic_core.slack", "relic_core.context", "relic_core.trajectory",
+           "relic_core.alpha", "relic_core.store", "relic_core.research", "relic_core.slack", "relic_core.context",
+           "relic_core.trajectory",
            "relic_core.sessions", "relic_core.runner", "relic_core.research_budget", "relic_core.research_verify",
            "relic_core.research_calls", "relic_core.research_report", "relic_core.template", "relic_core.research_tool",
            "relic_core.desktop", "relic_core.wake", "relic_core.api")

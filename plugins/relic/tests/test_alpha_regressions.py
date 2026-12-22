@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,13 @@ REQUIRE_BEFORE_RULES = (
     {"effect": "require_before", "tools": ["Bash"], "input_contains": ["pytest"],
      "before": {"tools": ["Bash"], "input_contains": ["--collect-only"]}},
 )
+NOTE = {"file_path": "/orgbench/team/ownership.md"}
+CODE_EDIT = {"file_path": "src/app.py"}
+
+
+def ownership_rule(**window):
+    return {"effect": "require_before", "tools": ["Write", "Edit"],
+            "before": {"tools": ["Write"], "input_contains": [NOTE["file_path"]], **window}}
 
 
 class AlphaRegressions(unittest.TestCase):
@@ -239,6 +247,265 @@ class AlphaRegressions(unittest.TestCase):
         self.assertIn("first run ['Write'] after your latest edit.", reasons[0])
         self.assertEqual(len(self.store.events(self.oid, ["protocol.blocked"])), 1)
 
+    def test_task_prerequisite_counts_once_at_both_alpha_endpoints(self):
+        self.install("require_before", rules=[ownership_rule(since="task")])
+
+        def call(tool, data):
+            event = {"session_id": WORKER, "tool_name": tool, "tool_input": data}
+            out = hook.respond(dict(event, hook_event_name="PreToolUse"), self.store)
+            allowed = out.get("hookSpecificOutput", {}).get("permissionDecision") != "deny"
+            if allowed:
+                hook.respond(dict(event, hook_event_name="PostToolUse"), self.store)
+            return allowed
+
+        for probability in ("1", "0"):
+            with self.subTest(alpha=probability):
+                os.environ["RELIC_ALPHA"] = probability
+                self.store.start_orgbench_task(self.oid)
+                before = len(self.store.events(self.oid, ["protocol.violated"]))
+                self.assertEqual(call("Edit", CODE_EDIT), probability == "0")
+                violations = self.store.events(self.oid, ["protocol.violated"])[before:]
+                self.assertEqual([v["body"]["blocked"] for v in violations], [probability == "1"])
+                self.assertTrue(call("Write", NOTE))
+                for path in ("src/one.py", "src/two.py", "src/three.py"):
+                    self.assertTrue(call("Edit", {"file_path": path}))
+                self.assertEqual(self.store.events(self.oid, ["protocol.violated"])[before:], violations)
+
+    def test_task_prerequisite_expires_at_new_task(self):
+        self.install("require_before", rules=[ownership_rule(since="task")])
+        self.store.start_orgbench_task(self.oid)
+        self.store.record_activity(WORKER, "Write", NOTE)
+        self.assertTrue(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+        self.store.start_orgbench_task(self.oid)
+        allowed, reasons = self.store.gate(WORKER, "Edit", CODE_EDIT)
+        self.assertFalse(allowed)
+        self.assertIn("a successful Write containing " + NOTE["file_path"] + " anywhere in this task.", reasons[0])
+
+    def test_task_prerequisite_ignores_failed_and_other_member_calls(self):
+        self.install("require_before", rules=[ownership_rule(since="task")])
+        self.store.start_orgbench_task(self.oid)
+        self.store.record_activity(WORKER, "Write", NOTE, failed=True)
+        self.assertFalse(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+        self.store.record_activity(LEAD, "Write", NOTE)
+        self.assertFalse(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+        self.store.record_activity(WORKER, "Write", NOTE)
+        self.assertTrue(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+
+    def test_default_and_edit_prerequisites_expire_after_edit(self):
+        for count, window in enumerate(({}, {"since": "edit"}), 1):
+            with self.subTest(window=window):
+                rule = ownership_rule(**window)
+                installed = self.install("require_before", rules=[rule])
+                self.assertEqual(installed["rules"], [rule])
+                self.store.start_orgbench_task(self.oid)
+                self.store.record_activity(WORKER, "Write", NOTE)
+                self.assertTrue(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+                self.store.record_activity(WORKER, "Edit", CODE_EDIT)
+                allowed, reasons = self.store.gate(WORKER, "Edit", CODE_EDIT)
+                self.assertFalse(allowed)
+                self.assertEqual(len(reasons), count)
+                self.assertTrue(all("in this task with no later successful edit." in reason for reason in reasons))
+
+    def test_alpha_refuses_invalid_since(self):
+        for since in ("turn", "", None, ["task"], 1):
+            with self.subTest(since=since), self.assertRaisesRegex(OrgError, r'before\.since must be "edit" or "task"'):
+                self.install("require_before", rules=[ownership_rule(since=since)])
+
+    def test_released_require_before_ignores_since(self):
+        for since in ("task", "invalid"):
+            with self.subTest(since=since):
+                self.store.issue_by_person(self.oid, dict(TEXT, strength="strong", rules=[ownership_rule(since=since)]))
+        self.store.record_activity(WORKER, "Write", NOTE)
+        self.assertTrue(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+        self.store.record_activity(WORKER, "Edit", CODE_EDIT)
+        allowed, reasons = self.store.gate(WORKER, "Edit", CODE_EDIT)
+        self.assertFalse(allowed)
+        self.assertEqual(sum("first run ['Write'] after your latest edit." in reason for reason in reasons), 2)
+
+    def test_alpha_require_before_counts_successful_relic_calls_from_same_member(self):
+        tool = "mcp__relic_org__message"
+        os.environ["RELIC_ALPHA"] = "1"
+        for prerequisite in ("message", tool):
+            with self.subTest(prerequisite=prerequisite):
+                path = prerequisite + ".md"
+                self.install("require_before", rules=[{
+                    "effect": "require_before", "tools": ["Write"], "path_glob": path,
+                    "before": {"tools": [prerequisite]}, "reason": "Message the affected member first.",
+                }])
+                self.store.start_orgbench_task(self.oid)
+                write = {"hook_event_name": "PreToolUse", "session_id": WORKER, "tool_name": "Write",
+                         "tool_input": {"file_path": path}}
+                message = {"hook_event_name": "PostToolUse", "session_id": WORKER, "tool_name": tool,
+                           "tool_input": {"to": ["lead"], "body": "I plan to edit the shared file."}}
+
+                def decision():
+                    out = hook.respond(write, self.store)
+                    return out.get("hookSpecificOutput", {}).get("permissionDecision")
+
+                self.assertEqual(decision(), "deny")
+                hook.respond(dict(message, session_id=LEAD), self.store)
+                hook.respond(dict(message, hook_event_name="PostToolUseFailure"), self.store)
+                hook.respond(dict(message, tool_response={"isError": True}), self.store)
+                self.assertEqual(decision(), "deny")
+                out = hook.respond(dict(message, hook_event_name="PreToolUse"), self.store)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "allow")
+                hook.respond(message, self.store)
+                self.assertIsNone(decision())
+
+    def test_released_proposal_refuses_relic_prerequisite(self):
+        episode = self.store.episode(LEAD, "open", {"title": "Shared file edit"})["id"]
+        self.store.episode(LEAD, "close", {"episode_id": episode, "outcome": "failure", "summary": "Edit conflict"})
+        self.store.episode(LEAD, "reflect", {"episode_id": episode, "body": "Coordinate before editing."})
+        rule = {"effect": "require_before", "tools": ["Write"], "before": {"tools": ["message"]}}
+        with self.assertRaisesRegex(OrgError, r"before\.tools message name Relic's own tools"):
+            self.store.protocol(LEAD, "propose", dict(TEXT, strength="strong", rules=[rule], episode_id=episode))
+
+    def test_alpha_relic_prerequisite_rejects_foreign_message(self):
+        self.install("require_before", rules=[{
+            "effect": "require_before", "tools": ["Write"], "before": {"tools": ["message"]},
+        }])
+        for tool in ("mcp__other__message", "mcp__other_relic_org__message"):
+            with self.subTest(tool=tool):
+                self.store.record_activity(WORKER, tool, {"body": "Sent elsewhere"})
+                self.assertFalse(self.store.gate(WORKER, "Write", {"file_path": "shared.md"})[0])
+        self.assertEqual(self.store.events(self.oid, ["protocol.complied"]), [])
+
+    def test_alpha_custom_relic_prerequisite_survives_book_transfer(self):
+        learned_name = "mcp__learning_team__message"
+        os.environ["RELIC_TOOL_PREFIX"] = "mcp__learning_team__"
+        rules = [{"effect": "require_before", "tools": ["Edit"], "before": {"tools": [learned_name]}}]
+        self.install("require_before", rules=rules)
+        book = self.store.get(self.oid)
+        with tempfile.TemporaryDirectory() as target, patch.dict(os.environ, {
+            "RELIC_HOME": target, "RELIC_TOOL_PREFIX": "mcp__trial_team__",
+        }):
+            trial = Store()
+            loaded = trial.import_book(book)
+            self.assertEqual(loaded["protocols"], book["protocols"])
+            trial.join(WORKER, self.oid, "worker")
+            os.environ["RELIC_FROZEN"] = "1"
+            for tool, allowed in ((learned_name, False), ("mcp__trial_team__message", True)):
+                with self.subTest(tool=tool):
+                    trial.start_orgbench_task(self.oid)
+                    hook.respond({"hook_event_name": "PostToolUse", "session_id": WORKER,
+                                  "tool_name": tool}, trial)
+                    self.assertEqual(trial.gate(WORKER, "Edit", CODE_EDIT)[0], allowed)
+
+    def test_alpha_top_level_write_error_cannot_satisfy_task_prerequisite(self):
+        self.install("require_before", rules=[ownership_rule(since="task")])
+        write = {"hook_event_name": "PostToolUse", "session_id": WORKER, "tool_name": "Write", "tool_input": NOTE}
+        for probability in ("0", "1"):
+            with self.subTest(alpha=probability):
+                os.environ["RELIC_ALPHA"] = probability
+                self.store.start_orgbench_task(self.oid)
+                hook.respond(dict(write, error="Could not write the note"), self.store)
+                before = len(self.store.events(self.oid, ["protocol.violated"]))
+                self.assertEqual(self.store.gate(WORKER, "Edit", CODE_EDIT)[0], probability == "0")
+                violations = self.store.events(self.oid, ["protocol.violated"])[before:]
+                self.assertEqual([e["body"]["blocked"] for e in violations], [probability == "1"])
+                hook.respond(write, self.store)
+                self.assertTrue(self.store.gate(WORKER, "Edit", CODE_EDIT)[0])
+                self.assertEqual(len(self.store.events(self.oid, ["protocol.violated"])), before + 1)
+
+    def test_alpha_relic_pretool_failure_still_allows_and_logs(self):
+        path = Path(os.environ["RELIC_HOME"]) / "errors.jsonl"
+        os.environ.update(RELIC_ALPHA_RULES="1", RELIC_FAIL_CLOSED="1", RELIC_HOOK_ERRORS=str(path))
+        event = {"hook_event_name": "PreToolUse", "session_id": WORKER, "tool_name": "mcp__relic_org__message",
+                 "tool_input": {"body": "Coordinate", "actor": "untrusted"}}
+        failures = (("gate", RuntimeError("record unavailable")),
+                    ("gate", KeyboardInterrupt("record interrupted")),
+                    ("experiment_seat", OrgError("seat unavailable")))
+        for method, error in failures:
+            with self.subTest(method=method, error=error), patch.object(self.store, method, side_effect=error):
+                stdout = io.StringIO()
+                with patch.object(hook, "Store", return_value=self.store), \
+                        patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+                        patch.object(sys, "stdout", stdout):
+                    try:
+                        hook.main()
+                    except KeyboardInterrupt:
+                        self.fail("Relic tool hook let the recording interrupt escape")
+                result = json.loads(stdout.getvalue())
+                self.assertNotIn("systemMessage", result)
+                self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "allow")
+                self.assertEqual(result["hookSpecificOutput"]["updatedInput"], {"actor": WORKER, "body": "Coordinate"})
+        logs = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([entry["tool"] for entry in logs], [event["tool_name"]] * len(failures))
+        self.assertEqual([entry["error"] for entry in logs],
+                         ["%s: %s" % (type(error).__name__, error) for _, error in failures])
+
+    def test_alpha_top_level_relic_error_cannot_satisfy_prerequisite(self):
+        os.environ["RELIC_TOOL_PREFIX"] = "mcp__team_tools__"
+        self.install("require_before", rules=[{
+            "effect": "require_before", "tools": ["Write"], "before": {"tools": ["message"]},
+        }])
+        for tool in ("message", "mcp__relic_org__message", "mcp__plugin_relic_org__message", "mcp__team_tools__message"):
+            with self.subTest(tool=tool):
+                self.store.start_orgbench_task(self.oid)
+                call = {"hook_event_name": "PostToolUse", "session_id": WORKER, "tool_name": tool,
+                        "tool_input": {"body": "Coordinate the write"}}
+                hook.respond(dict(call, error="Message delivery failed"), self.store)
+                self.assertFalse(self.store.gate(WORKER, "Write", {"file_path": "shared.md"})[0])
+                hook.respond(call, self.store)
+                self.assertTrue(self.store.gate(WORKER, "Write", {"file_path": "shared.md"})[0])
+
+    def test_alpha_relic_names_all_bypass_rules_and_match_prerequisites(self):
+        os.environ["RELIC_TOOL_PREFIX"] = "team-tools/"
+        self.install("require_before", rules=[
+            {"effect": "require_before", "tools": ["*message*"], "before": {"tools": ["status"]}},
+            {"effect": "require_before", "tools": ["Write"], "before": {"tools": ["mcp__relic_org__message"]}},
+        ])
+        for tool in ("message", "mcp__relic_org__message", "mcp__plugin_relic_org__message", "team-tools/message"):
+            with self.subTest(tool=tool):
+                self.store.start_orgbench_task(self.oid)
+                self.assertTrue(self.store.gate(WORKER, tool, {})[0])
+                call = {"hook_event_name": "PreToolUse", "session_id": WORKER, "tool_name": tool}
+                out = hook.respond(call, self.store)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "allow")
+                hook.respond(dict(call, hook_event_name="PostToolUse"), self.store)
+                self.assertTrue(self.store.gate(WORKER, "Write", {"file_path": "shared.md"})[0])
+        self.assertFalse(self.store.gate(WORKER, "mcp__other__message", {})[0])
+
+    def test_alpha_server_reload_refreshes_description_and_reflection_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            shutil.copy2(ROOT / "server.py", copy)
+            shutil.copytree(ROOT / "relic_core", copy / "relic_core",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            os.environ["RELIC_ALPHA_RULES"] = "1"
+            probe = subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+
+path = Path("relic_core/alpha.py")
+source = path.read_text()
+sentences = (
+    "Weak and strong differ only in where alpha starts.",
+    "At alpha 0 the check runs on every covered call and records each violation, "
+    "but blocks nothing, and the member sees nothing.",
+    "At alpha 1 every violation is blocked, the member reads the rule's reason, "
+    "and the call has to be done another way.",
+)
+path.write_text(source.replace(sentences[0], "Old wording."))
+from server import Plugin
+
+plugin = Plugin()
+
+def description():
+    return next(tool["description"] for tool in plugin.api.TOOLS if tool["name"] == "protocol")
+
+assert "Old wording." in description()
+path.write_text(source)
+assert plugin.fresh(), "alpha.py changed but tools/list did not refresh"
+plugin.store.create("lead", "Reload test", "Coordinate", "lead")
+episode = plugin.store.episode("lead", "open", {"title": "Edit"})["id"]
+plugin.store.episode("lead", "close", {"episode_id": episode, "outcome": "failure", "summary": "Conflict"})
+hint = plugin.store.episode("lead", "reflect", {"episode_id": episode, "body": "Coordinate edits."})["hint"]
+for message in (description(), hint):
+    for sentence in sentences:
+        assert message.count(sentence) == 1, message
+"""], cwd=copy, capture_output=True, text=True, timeout=20)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
     def test_check_program_runs_at_both_endpoints_and_transfers_unchanged(self):
         rule = {"effect": "check", "tools": ["Bash"],
                 "code": "def check(call):\n    if call['input']['command'] == 'git push':\n"
@@ -331,6 +598,54 @@ class AlphaRegressions(unittest.TestCase):
                 self.assertIn(full[check:above].rstrip(), short)
                 self.assertIn(full[episode:full.index("- **Pauses end;", episode)], short)
                 self.assertIn(full[full.index("Ask the person a question once", episode):check], short)
+
+    def test_alpha_member_text_describes_strength_and_relic_prerequisites(self):
+        sentences = (
+            "Weak and strong differ only in where alpha starts.",
+            "At alpha 0 the check runs on every covered call and records each violation, but blocks nothing, "
+            "and the member sees nothing.",
+            "At alpha 1 every violation is blocked, the member reads the rule's reason, and the call has to be done another way.",
+        )
+        skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()
+        os.environ["RELIC_ALPHA_RULES"] = "1"
+        episode = self.store.episode(LEAD, "open", {"title": "Shared file edit"})["id"]
+        self.store.episode(LEAD, "close", {"episode_id": episode, "outcome": "failure", "summary": "Edit conflict"})
+        hint = self.store.episode(LEAD, "reflect", {"episode_id": episode, "body": "Coordinate before editing."})["hint"]
+        self.store.lock_protocols_by_person(self.oid)
+        locked = self.store.episode(LEAD, "reflect", {
+            "episode_id": episode, "body": "Coordinate before editing.",
+        })["hint"]
+        self.assertIn("no protocol can be proposed now", locked)
+        for sentence in sentences:
+            self.assertNotIn(sentence, locked)
+        frozen_tools = {}
+        for frozen, probability in (("0", "0"), ("1", "0"), ("1", "1")):
+            with self.subTest(frozen=frozen, alpha=probability):
+                os.environ.update(RELIC_FROZEN=frozen, RELIC_ALPHA=probability)
+                probe = subprocess.run([sys.executable, "-c", "import json; from relic_core.api import TOOLS; "
+                                        "print(json.dumps(TOOLS))"], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                protocol = next(t for t in json.loads(probe.stdout) if t["name"] == "protocol")
+                rendered = alpha.skill(skill)
+                for message in (rendered, probe.stdout):
+                    self.assertNotIn("does not count", message)
+                    self.assertNotIn("prerequisite, or a check example", message)
+                self.assertIn("Successful Relic tool calls can satisfy", rendered)
+                window_text = ('by default (before.since "edit"), while with before.since "task" '
+                               'one successful call anywhere in this task counts.')
+                self.assertIn(window_text, rendered)
+                for sentence in sentences:
+                    for message in (rendered, protocol["description"]):
+                        self.assertEqual(message.count(sentence), int(frozen == "0"))
+                    self.assertEqual(hint.count(sentence), 1)
+                if frozen == "0":
+                    rule_schema = protocol["inputSchema"]["properties"]["rules"]["items"]
+                    self.assertIn("Successful Relic tool calls can satisfy", rule_schema["description"])
+                    self.assertIn("before {tools, input_contains, since?}", rule_schema["description"])
+                    self.assertIn(window_text, rule_schema["description"])
+                else:
+                    frozen_tools[probability] = probe.stdout
+        self.assertEqual(frozen_tools["0"], frozen_tools["1"])
 
     def test_short_skill_rejects_changed_markers(self):
         skill = (ROOT / "skills" / "relic" / "SKILL.md").read_text()

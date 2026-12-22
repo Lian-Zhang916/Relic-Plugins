@@ -589,31 +589,48 @@ def activity_kind(tool):
 
 RELIC_TOOLS = {"create", "join", "status", "message", "inbox", "work", "episode", "protocol", "review", "trajectory", "panel",
                "group", "slack", "research"}  # every tool of relic_core/api.py (tests/test_protocol_bugs.py checks it)
+RELIC_TOOL_PREFIXES = ("mcp__plugin_relic_org__", "mcp__relic_org__")
 # Chat members (relic_core/chat.py) discuss but have no files or commands: a ChatGPT chat ("chatgpt:<chat id>") and a
 # Claude chat of the Claude desktop app ("claude-chat:<name>").
 CHAT_HARNESSES = ("chatgpt", "claude-chat")
 HARNESSES = ("claude-code", "codex", "antigravity") + CHAT_HARNESSES
 
 
+def _alpha_relic_prefixes(custom=None):
+    if custom is None:
+        custom = os.getenv("RELIC_TOOL_PREFIX")
+    return (*RELIC_TOOL_PREFIXES, custom) if custom else RELIC_TOOL_PREFIXES
+
+
+def _alpha_relic_name(tool):
+    if tool in RELIC_TOOLS:
+        return tool
+    for prefix in _alpha_relic_prefixes():
+        if tool.startswith(prefix) and tool[len(prefix):] in RELIC_TOOLS:
+            return tool[len(prefix):]
+    return None
+
+
 def is_relic_tool(tool):
+    if alpha.on():
+        return _alpha_relic_name(tool) is not None
     # Claude Code names plugin tools mcp__plugin_relic_org__<tool>, Codex mcp__relic_org__<tool>.
     return tool.startswith("mcp__") and "relic_org__" in tool and short_tool(tool) in RELIC_TOOLS
 
 
 # The names a rule's tool patterns can meet Relic's own tools by: Claude Code's mcp__plugin_relic_org__<tool>, Codex's
 # mcp__relic_org__<tool> and the short name (_tool_matches tries it too). The hook never runs a rule on them
-# (Store.gate) and does not count their calls as activity (Store.record_activity).
-RELIC_TOOL_NAMES = tuple(name for tool in sorted(RELIC_TOOLS)
-                         for name in ("mcp__plugin_relic_org__" + tool, "mcp__relic_org__" + tool, tool))
+# (Store.gate). Only alpha mode records their successful calls as activity (Store.record_activity).
+RELIC_TOOL_NAMES = tuple(prefix + tool for tool in sorted(RELIC_TOOLS) for prefix in (*RELIC_TOOL_PREFIXES, ""))
 # Calls the hook does judge, as the harnesses name them, and tools of other MCP servers.
 GATED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep", "LS",
                "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "SendMessage", "Skill", "exec_command", "shell",
                "apply_patch", "mcp__x__y", "mcp__plugin_x_y__z")
 
 
-def relic_only(pattern):
-    """Whether a tool name pattern names Relic's own tools and nothing else: a rule on it would never run, and a
-    prerequisite on it (require_before) could never be met. Relic's tool names themselves count ("message" is
+def relic_only(pattern, relic_prefix=None):
+    """Whether a tool name pattern names Relic's own tools and nothing else: a rule on it would never run, and
+    only alpha mode can satisfy a prerequisite on it. Relic's tool names themselves count ("message" is
     Relic's message tool; another server's tool of that name is named in full, mcp__<server>__message), and so does a
     wildcard that only meets them; one that also matches names around them ("*message*") does not."""
     if not isinstance(pattern, str):
@@ -624,7 +641,8 @@ def relic_only(pattern):
 
     if hits(name for tool in GATED_TOOLS for name in (tool, short_tool(tool))):
         return False
-    if "relic_org" in pattern or pattern in RELIC_TOOL_NAMES:
+    own_namespace = (pattern.startswith(_alpha_relic_prefixes(relic_prefix)) if alpha.on() else "relic_org" in pattern)
+    if own_namespace or pattern in RELIC_TOOL_NAMES:
         return True
     if not hits(RELIC_TOOL_NAMES):
         return False
@@ -677,6 +695,8 @@ def patch_paths(patch):
 def normalize(tool, tool_input):
     """Map a harness-specific tool call to the shared vocabulary: (tool, input)."""
     tool_input = tool_input if isinstance(tool_input, dict) else {"value": tool_input}
+    if alpha.on() and is_relic_tool(tool):
+        return tool, tool_input
     if tool in ORGBENCH_ALIASES:  # [OrgBench integration] see ORGBENCH_ALIASES
         relic, field = ORGBENCH_ALIASES[tool]
         key = "command" if relic == "Bash" else "file_path"
@@ -820,9 +840,13 @@ def validate_rules(rules):
             if "before" in rule:
                 before = rule["before"]
                 if (rule["effect"] != "require_before" or not isinstance(before, dict)
-                        or set(before) - {"tools", "input_contains"} or not before.get("tools")):
-                    raise OrgError("Only require_before takes before (tools and optional input_contains).")
+                        or set(before) - {"tools", "input_contains", "since"} or not before.get("tools")):
+                    raise OrgError("Only require_before takes before (tools, optional input_contains and since).")
+                if before.get("since", "edit") not in ("edit", "task"):
+                    raise OrgError('before.since must be "edit" or "task".')
                 for key, items in before.items():
+                    if key == "since":
+                        continue
                     if not isinstance(items, list) or not all(isinstance(v, str) and v.strip() for v in items):
                         raise OrgError("before." + key + " must be a list of nonempty strings.")
         tools = rule.get("tools")
@@ -857,12 +881,13 @@ def validate_rules(rules):
                 raise OrgError("require_before needs before: {tools: [...], input_contains?: [...]}.")
             if not isinstance(before["tools"], list) or not all(isinstance(t, str) and t for t in before["tools"]):
                 raise OrgError("before.tools must be a list of tool name patterns, e.g. [\"Bash\"].")
-            named = [t for t in before["tools"] if is_relic_tool(t) or relic_only(t)]
-            if named:
-                raise OrgError("before.tools %s name Relic's own tools. Relic does not count their calls, so a member "
-                               "could never meet this requirement and every call the rule covers would be blocked. "
-                               "Name a tool whose calls count, e.g. [\"Bash\"] with input_contains [\"pytest\"]."
-                               % ", ".join(named))
+            if not alpha.on():
+                named = [t for t in before["tools"] if is_relic_tool(t) or relic_only(t)]
+                if named:
+                    raise OrgError("before.tools %s name Relic's own tools. Relic does not count their calls, so a member "
+                                   "could never meet this requirement and every call the rule covers would be blocked. "
+                                   "Name a tool whose calls count, e.g. [\"Bash\"] with input_contains [\"pytest\"]."
+                                   % ", ".join(named))
         if rule["effect"] == "check":
             _validate_check(rule)
             if tools == [REPLY] and any(example["expect"] == "review" for example in rule["examples"]):
@@ -890,8 +915,24 @@ def _contains(needles, tool_input):
     return all(n.casefold() in body for n in needles)
 
 
-def _matches_before(before, tool, tool_input):
-    return _tool_matches(before["tools"], tool) and _contains(before.get("input_contains", []), tool_input)
+def _matches_before(before, tool, tool_input, relic_prefix=None, recorded_kind=None):
+    patterns = before["tools"]
+    if alpha.on():
+        if recorded_kind is None:
+            name = _alpha_relic_name(tool)
+        elif recorded_kind == "relic":
+            # Activity records ownership at call time. Relic's short names have distinct suffixes.
+            name = next((name for name in RELIC_TOOLS if tool.endswith(name)), None)
+        else:
+            name = None
+        if name:
+            # Interpret the written patterns in the namespace in which the protocol was proposed.
+            names = (name, *(prefix + name for prefix in _alpha_relic_prefixes(relic_prefix)))
+            return (_contains(before.get("input_contains", []), tool_input)
+                    and any(fnmatch.fnmatchcase(alias, pattern) for alias in names for pattern in patterns))
+        # Other servers may share a short name with a Relic tool. A Relic-only pattern is reserved.
+        patterns = [pattern for pattern in patterns if not relic_only(pattern, relic_prefix)]
+    return _tool_matches(patterns, tool) and _contains(before.get("input_contains", []), tool_input)
 
 
 def _paths_of(tool_input):
@@ -3971,12 +4012,14 @@ class Store:
                      "votes": {member: {"vote": "approve", "reason": "author", "at": now()}}, "uses": [], "created_at": now()}
                 if alpha.on() and not retire_target:
                     p["alpha"] = alpha.STRENGTHS[strength]
+                    if any(rule["effect"] == "require_before" for rule in rules):
+                        p["before_relic_prefix"] = os.getenv("RELIC_TOOL_PREFIX", "")
                 if summary:
                     p["summary_for_person"] = summary
                 org["protocols"][pid] = p
                 self._event(db, org["id"], member, "protocol.proposed", {"id": pid, "strength": strength})
                 self._maybe_activate(org, db, p)
-                return p
+                return alpha.hidden(p)
             p = org["protocols"].get(a.get("protocol_id"))
             if not p:
                 raise OrgError("Unknown protocol.")
@@ -3991,7 +4034,7 @@ class Store:
                 p["votes"][member] = {"vote": a["vote"], "reason": a["reason"], "at": now()}
                 self._event(db, org["id"], member, "protocol.voted", {"id": p["id"], "vote": a["vote"]})
                 self._maybe_activate(org, db, p)
-                return p
+                return alpha.hidden(p)
             if op == "use":
                 if p["status"] != "active":
                     raise OrgError("Record use of active protocols only.")
@@ -4041,6 +4084,8 @@ class Store:
                         p.get("evidence") or p.get("episode_id")):
                     raise OrgError("Missing member or evidence for protocol " + pid)
                 validate_rules(p["rules"])
+                if "before_relic_prefix" in p and not isinstance(p["before_relic_prefix"], str):
+                    raise OrgError("Invalid prerequisite tool prefix for " + pid)
                 for rule in p["rules"]:
                     if rule["effect"] == "check" and checker.sha256(rule["code"]) != rule.get("code_sha256"):
                         raise OrgError("Check fingerprint mismatch for " + pid)
@@ -4049,7 +4094,14 @@ class Store:
     def book_sha256(org):
         """Active protocols in id order, with the author's alpha, independent of the trial override."""
         fields = ("id", "version", "scope", "author", "title", "trigger", "guidance", "rules", "strength", "alpha")
-        active = [{k: p[k] for k in fields} for _, p in sorted(org["protocols"].items()) if p["status"] == "active"]
+        active = []
+        for _, p in sorted(org["protocols"].items()):
+            if p["status"] != "active":
+                continue
+            entry = {key: p[key] for key in fields}
+            if "before_relic_prefix" in p:
+                entry["before_relic_prefix"] = p["before_relic_prefix"]
+            active.append(entry)
         return hashlib.sha256(canonical(active).encode("utf-8")).hexdigest()
 
     def import_book(self, source, empty=False):
@@ -4321,8 +4373,10 @@ class Store:
                         programs.append((row, rule))
                     elif effect == "require_before":
                         before = rule["before"]
-                        done = (_matches_before(before, tool, data)
-                                or self._has_activity_since(org["id"], member, before, last_edit or 0))
+                        since = 0 if before.get("since") == "task" else (last_edit or 0)
+                        relic_prefix = p.get("before_relic_prefix")
+                        done = (_matches_before(before, tool, data, relic_prefix)
+                                or self._has_activity_since(org["id"], member, before, since, relic_prefix))
                         row.update(decision="allow" if done else "deny",
                                    reason="" if done else (rule.get("reason") or "Prerequisite missing.") + alpha.wanted(rule))
                     elif effect == "require_review":
@@ -4940,13 +4994,13 @@ class Store:
                              (*args, kind)).fetchone()
         return row[0] if row else None
 
-    def _has_activity_since(self, org_id, member, before, since):
+    def _has_activity_since(self, org_id, member, before, since, relic_prefix=None):
         with self.db() as db:
             if alpha.on():  # [Alpha rules]
                 where, args = self._activity_scope(db, org_id, member, since)
-                rows = db.execute("SELECT tool, body FROM activity JOIN activity_input USING(id) WHERE " + where +
+                rows = db.execute("SELECT tool, body, kind FROM activity JOIN activity_input USING(id) WHERE " + where +
                                   " AND failed=0", args)
-                return any(_matches_before(before, tool, json.loads(body)) for tool, body in rows)
+                return any(_matches_before(before, tool, json.loads(body), relic_prefix, kind) for tool, body, kind in rows)
             rows = db.execute("SELECT tool, summary FROM activity WHERE org_id=? AND member=? AND at>=? AND failed=0",
                               (org_id, member, since)).fetchall()
         for tool, summary in rows:

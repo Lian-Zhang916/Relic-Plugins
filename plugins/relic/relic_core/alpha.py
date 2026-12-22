@@ -68,6 +68,8 @@ def hidden(listed):
         return {k: v for k, v in listed.items() if k in (
             "id", "ref", "org", "org_name", "title", "status", "version", "author", "supersedes",
             "scope", "trigger", "guidance", "rules", "check")}
+    if on() and "before_relic_prefix" in listed:
+        return {k: v for k, v in listed.items() if k != "before_relic_prefix"}
     return listed
 
 
@@ -125,14 +127,22 @@ def wanted(rule):
     what = "/".join(before.get("tools") or [])
     if before.get("input_contains"):
         what += " containing " + ", ".join(before["input_contains"])
-    return " (The check looks for a successful %s in this task with no later successful edit.)" % what
+    when = ("anywhere in this task" if before.get("since") == "task"
+            else "in this task with no later successful edit")
+    return " (The check looks for a successful %s %s.)" % (what, when)
 
 
 # ---------------- what members read about the format ----------------
 CHOICE = ("Every protocol has text, checks and a probability of blocking a violation (alpha). "
-          "Checks run on every covered call and reply and record every violation. "
-          "You choose the strength when proposing. A weak protocol starts at alpha 0 (record only) and a "
-          "strong one at alpha 1 (block violations).")
+          "You choose the strength when proposing. A weak protocol starts at alpha 0 and a strong one at alpha 1. "
+          "Weak and strong differ only in where alpha starts. "
+          "At alpha 0 the check runs on every covered call and records each violation, but blocks nothing, "
+          "and the member sees nothing. "
+          "At alpha 1 every violation is blocked, the member reads the rule's reason, and the call has to be done another way.")
+RELIC_PREREQUISITES = "Successful Relic tool calls can satisfy a `require_before` prerequisite."
+PREREQUISITE_WINDOW = ('A require_before prerequisite needs a successful call with no later successful edit in this '
+                       'task by default (before.since "edit"), while with before.since "task" one successful call '
+                       'anywhere in this task counts.')
 FIXED = "The protocol book is fixed. Checks run on covered calls and replies. Violations are recorded and may block."
 _LOCK = ("- **Locked protocols.** The person can lock an organization's protocols, and your context then says so. "
          "While they are locked, `protocol op=propose` and `op=vote` are refused there; this also covers its subgroups, "
@@ -171,6 +181,10 @@ SKILL_LEARN = (
   - **strong**: `{title, rationale, episode_id, rules}`, proposed from a closed episode you reflected on. Rules are enforced on every member's tool calls by the hook:
 """, _FORMAT),
     (_LOCK, _TEAM_LOCK),
+    ("""  Rules cannot gate the organization's own tools and cannot veto every action: a rule (or a `require_before`
+  prerequisite, or a check example) that names Relic's own tools is refused, since Relic never runs it there.""",
+     "  Rules cannot veto every action. Relic refuses its own tools as rule targets and check examples.\n"
+     "  " + RELIC_PREREQUISITES + "\n  " + PREREQUISITE_WINDOW),
     ("## Strong rules with a check program", "## Rules with a check program"),
     ("`deny` blocks the call; the member reads `reason`", "`deny` marks a violation. If blocked, the member reads `reason`"),
     ("`review` works like `require_review`: the member gets a review request",
@@ -353,6 +367,9 @@ def tool_description(text):
 
 
 def rule_description(text):
+    text = replace_once(text, "before {tools, input_contains} for require_before, reason.",
+                        "before {tools, input_contains, since?} for require_before, reason. "
+                        + RELIC_PREREQUISITES + " " + PREREQUISITE_WINDOW)
     text = replace_once(text, "review: another member approves the exact action",
                         "review: if blocked for review, another member approves the exact action")
     text = replace_once(text, "the member's latest 20 tool calls here", "the member's latest 20 non-Relic tool calls in this task")

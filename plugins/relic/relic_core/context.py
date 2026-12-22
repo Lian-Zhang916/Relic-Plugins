@@ -74,7 +74,8 @@ def _rule_text(rule):
     """A rule in a few words. One written before Relic refused rules on its own tools says that it is not enforced."""
     if _relic_only(rule.get("tools")):
         return "%s (never enforced: Relic does not run rules on its own tools)" % "/".join(rule["tools"])
-    if rule.get("effect") == "require_before" and _relic_only((rule.get("before") or {}).get("tools")):
+    if (not alpha.on() and rule.get("effect") == "require_before"
+            and _relic_only((rule.get("before") or {}).get("tools"))):
         return "%s requires %s (not enforced: Relic does not count calls of its own tools, so it could never be met)" % (
             "/".join(rule["tools"]), "/".join(rule["before"]["tools"]))
     who = ""
