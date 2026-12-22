@@ -21,6 +21,14 @@ LEAD, WORKER = "lead-session", "worker-session"
 CALL = {"command": "git push"}
 TEXT = {"title": "Review changes", "rationale": "Coordinate releases", "trigger": "Before publishing",
         "guidance": "Check the release first.", "evidence": ["release notes"]}
+REQUIRE_BEFORE_RULES = (
+    {"effect": "require_before", "tools": ["Write", "Edit"],
+     "before": {"tools": ["Write"], "input_contains": ["/orgbench/team/"]}},
+    {"effect": "require_before", "tools": ["Edit", "Write"],
+     "before": {"tools": ["Bash"], "input_contains": ["/orgbench/team/plan.md"]}},
+    {"effect": "require_before", "tools": ["Bash"], "input_contains": ["pytest"],
+     "before": {"tools": ["Bash"], "input_contains": ["--collect-only"]}},
+)
 
 
 class AlphaRegressions(unittest.TestCase):
@@ -186,6 +194,50 @@ class AlphaRegressions(unittest.TestCase):
             self.assertFalse(self.store.gate(WORKER, "Bash", CALL)[0])
         self.assertTrue(self.store.gate(WORKER, "Bash", {"command": "git status"})[0])
         self.assertEqual(len(self.store.events(self.oid, ["protocol.violated"])), 4)
+
+    def test_require_before_self_lock_at_both_alpha_endpoints(self):
+        for rule in REQUIRE_BEFORE_RULES:
+            self.install("require_before", rules=[rule])
+        plan_command = {"command": "echo /orgbench/team/plan.md"}
+        run_tests = {"command": "pytest tests/x.py"}
+        calls = (
+            ("Bash", run_tests, (), ("P3",)),
+            ("Bash", {"command": "pytest --collect-only -q"}, ("P3",), ()),
+            ("Bash", run_tests, ("P3",), ()),
+            ("Write", {"file_path": "/orgbench/team/r1.md"}, ("P1",), ("P2",)),
+            ("Bash", plan_command, (), ()),
+            ("Write", {"file_path": "/orgbench/team/plan.md"}, ("P1", "P2"), ()),
+            ("Bash", plan_command, (), ()),
+            ("Write", {"file_path": "src/a.hpp"}, ("P1", "P2"), ()),
+            ("Bash", plan_command, (), ()),
+            ("Write", {"file_path": "src/b.hpp"}, ("P2",), ("P1",)),
+        )
+        kinds = ["protocol.complied", "protocol.violated"]
+        for probability in ("1", "0"):
+            os.environ["RELIC_ALPHA"] = probability
+            self.store.start_orgbench_task(self.oid)
+            for tool, data, complied, violated in calls:
+                with self.subTest(alpha=probability, tool=tool, input=data):
+                    event = {"session_id": WORKER, "tool_name": tool, "tool_input": data}
+                    before = len(self.store.events(self.oid, kinds))
+                    result = hook.respond(dict(event, hook_event_name="PreToolUse"), self.store)
+                    blocked = probability == "1" and bool(violated)
+                    self.assertEqual(result.get("hookSpecificOutput", {}).get("permissionDecision"),
+                                     "deny" if blocked else None)
+                    checks = self.store.events(self.oid, kinds)[before:]
+                    self.assertCountEqual([(check["kind"], check["body"]["id"], check["body"]["blocked"])
+                                           for check in checks],
+                                          [("protocol.complied", pid, False) for pid in complied] +
+                                          [("protocol.violated", pid, blocked) for pid in violated])
+                    if not blocked:
+                        hook.respond(dict(event, hook_event_name="PostToolUse"), self.store)
+
+    def test_released_require_before_still_blocks_its_own_prerequisite(self):
+        self.store.issue_by_person(self.oid, dict(TEXT, strength="strong", rules=[REQUIRE_BEFORE_RULES[0]]))
+        allowed, reasons = self.store.gate(WORKER, "Write", {"file_path": "/orgbench/team/plan.md"})
+        self.assertFalse(allowed)
+        self.assertIn("first run ['Write'] after your latest edit.", reasons[0])
+        self.assertEqual(len(self.store.events(self.oid, ["protocol.blocked"])), 1)
 
     def test_check_program_runs_at_both_endpoints_and_transfers_unchanged(self):
         rule = {"effect": "check", "tools": ["Bash"],

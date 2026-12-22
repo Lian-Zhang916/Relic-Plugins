@@ -890,6 +890,10 @@ def _contains(needles, tool_input):
     return all(n.casefold() in body for n in needles)
 
 
+def _matches_before(before, tool, tool_input):
+    return _tool_matches(before["tools"], tool) and _contains(before.get("input_contains", []), tool_input)
+
+
 def _paths_of(tool_input):
     if isinstance(tool_input.get("paths"), list) and tool_input["paths"]:
         return [path_rules.path_text(p) for p in tool_input["paths"] if isinstance(p, str) and p]
@@ -4316,7 +4320,9 @@ class Store:
                         jobs.append((rule["code"], call))
                         programs.append((row, rule))
                     elif effect == "require_before":
-                        done = self._has_activity_since(org["id"], member, rule["before"], last_edit or 0)
+                        before = rule["before"]
+                        done = (_matches_before(before, tool, data)
+                                or self._has_activity_since(org["id"], member, before, last_edit or 0))
                         row.update(decision="allow" if done else "deny",
                                    reason="" if done else (rule.get("reason") or "Prerequisite missing.") + alpha.wanted(rule))
                     elif effect == "require_review":
@@ -4940,8 +4946,7 @@ class Store:
                 where, args = self._activity_scope(db, org_id, member, since)
                 rows = db.execute("SELECT tool, body FROM activity JOIN activity_input USING(id) WHERE " + where +
                                   " AND failed=0", args)
-                return any(_tool_matches(before["tools"], tool) and
-                           _contains(before.get("input_contains", []), json.loads(body)) for tool, body in rows)
+                return any(_matches_before(before, tool, json.loads(body)) for tool, body in rows)
             rows = db.execute("SELECT tool, summary FROM activity WHERE org_id=? AND member=? AND at>=? AND failed=0",
                               (org_id, member, since)).fetchall()
         for tool, summary in rows:
