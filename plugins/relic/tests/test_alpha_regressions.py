@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from hooks import relic_hook as hook
-from relic_core import alpha, context, runner, template
+from relic_core import alpha, context, runner, store, template
 from relic_core.store import OrgError, Store
 
 LEAD, WORKER = "lead-session", "worker-session"
@@ -322,6 +322,68 @@ class AlphaRegressions(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertEqual(sum("first run ['Write'] after your latest edit." in reason for reason in reasons), 2)
 
+    def test_alpha_exposes_only_selected_reasons(self):
+        for effect in ("require_review", "deny"):
+            with self.subTest(effect=effect):
+                initial = self.install("require_review", strength="weak", rules=[{
+                    "effect": "require_review", "tools": ["Bash"], "input_contains": [effect], "reason": "Record only.",
+                }])
+                enforcing = self.install(effect, rules=[{
+                    "effect": effect, "tools": ["Bash"], "input_contains": [effect], "reason": "Actual gate.",
+                }])
+                allowed, reasons = self.store.gate(WORKER, "Bash", {"command": effect})
+                self.assertFalse(allowed)
+                self.assertIn("Actual gate.", " ".join(reasons))
+                self.assertNotIn("Record only.", " ".join(reasons))
+                violations = [e["body"] for e in self.store.events(self.oid, ["protocol.violated"])
+                              if e["body"]["reason"] in ("Record only.", "Actual gate.")]
+                self.assertFalse(next(row for row in violations if row["id"] == initial["id"])["blocked"])
+                if effect == "require_review":
+                    review, = self.store.get(self.oid)["reviews"].values()
+                    self.assertEqual(review["why"], "Actual gate.")
+                    self.assertEqual(review["protocols"], [enforcing["id"]])
+
+    def test_imported_wildcard_keeps_its_prerequisite_meaning_and_hash(self):
+        self.install("require_before", rules=[{
+            "effect": "require_before", "tools": ["Write"], "before": {"tools": ["mcp__plugin_*"]},
+        }])
+        book = self.store.get(self.oid)
+        protocol, = book["protocols"].values()
+        protocol.pop("before_relic_prefix", None)  # snapshot from before 582c59d
+        fingerprint = Store.book_sha256(book)
+        with tempfile.TemporaryDirectory() as target, patch.dict(os.environ, {"RELIC_HOME": target}):
+            trial = Store()
+            imported = trial.import_book(book)
+            self.assertEqual(Store.book_sha256(imported), fingerprint)
+            trial.join(WORKER, self.oid, "worker")
+            trial.record_activity(WORKER, "mcp__relic_org__message", {"body": "From Relic"})
+            self.assertFalse(trial.gate(WORKER, "Write", CODE_EDIT)[0])
+            trial.record_activity(WORKER, "mcp__plugin_other__create", {})
+            self.assertTrue(trial.gate(WORKER, "Write", CODE_EDIT)[0])
+            self.assertEqual(Store.book_sha256(trial.get(self.oid)), fingerprint)
+
+    def test_alpha_import_accepts_external_tool_sharing_custom_prefix(self):
+        self.install("deny", rules=[{"effect": "deny", "tools": ["org_write"], "reason": "No writes."}])
+        book = self.store.get(self.oid)
+        with tempfile.TemporaryDirectory() as target, patch.dict(os.environ, {
+            "RELIC_HOME": target, "RELIC_TOOL_PREFIX": "org_",
+        }):
+            trial = Store()
+            self.assertEqual(trial.import_book(book)["protocols"], book["protocols"])
+            trial.join(WORKER, self.oid, "worker")
+            self.assertFalse(trial.gate(WORKER, "org_write", {})[0])
+
+    def test_alpha_external_create_alias_gets_write_checks(self):
+        self.install("deny", rules=[{"effect": "deny", "tools": ["Write"], "reason": "No writes."}])
+        for tool in ("create", "mcp__team__create", "mcp__other__create"):
+            with self.subTest(tool=tool), patch.dict(os.environ, {"RELIC_TOOL_PREFIX": "mcp__team__"}), \
+                    patch.dict(store.ORGBENCH_ALIASES, {tool: ("Write", "path")}):
+                out = hook.respond({"hook_event_name": "PreToolUse", "session_id": WORKER,
+                                    "tool_name": tool, "tool_input": {"path": "shared.md"}}, self.store)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                call = self.store.events(self.oid, ["protocol.call"])[-1]["body"]
+                self.assertEqual((call["tool"], call["checks"]), ("Write", 1))
+
     def test_alpha_require_before_counts_successful_relic_calls_from_same_member(self):
         tool = "mcp__relic_org__message"
         os.environ["RELIC_ALPHA"] = "1"
@@ -503,6 +565,47 @@ hint = plugin.store.episode("lead", "reflect", {"episode_id": episode, "body": "
 for message in (description(), hint):
     for sentence in sentences:
         assert message.count(sentence) == 1, message
+"""], cwd=copy, capture_output=True, text=True, timeout=20)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_old_server_reload_keeps_custom_prefix_metadata_private(self):
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            shutil.copy2(ROOT / "server.py", copy)
+            shutil.copytree(ROOT / "relic_core", copy / "relic_core",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            os.environ.update(RELIC_ALPHA_RULES="1", RELIC_TOOL_PREFIX="org_")
+            probe = subprocess.run([sys.executable, "-c", r"""
+from pathlib import Path
+
+path = Path("relic_core/alpha.py")
+source = path.read_text()
+path.write_text(source + "\ndef hidden(listed):\n    return listed\n")
+import server
+from relic_core import runner
+
+server.MODULES = tuple(name for name in server.MODULES if name != "relic_core.alpha")
+plugin = server.Plugin()
+old_store = plugin.store
+path.write_text(source)
+plugin.stamp = -1
+plugin.fresh()
+store = plugin.store
+assert store is not old_store, "the old server did not reload the store"
+oid = store.create("lead", "Reload test", "Coordinate", "lead")["id"]
+store.add_seat(oid, "worker", "", runner.default_config("claude-code"))
+store.join("worker", oid, "worker")
+p = store.protocol("lead", "propose", {
+    "title": "Coordinate", "rationale": "Shared files", "trigger": "Before edits",
+    "guidance": "Coordinate first.", "evidence": ["Guidelines"], "strength": "strong",
+    "rules": [{"effect": "require_before", "tools": ["Write"], "before": {"tools": ["org_message"]}}],
+})
+v = store.protocol("worker", "vote", {"protocol_id": p["id"], "vote": "approve", "reason": "Reviewed"})
+detail = store.protocol("worker", "list", {"protocol_id": p["id"]})
+assert store.get(oid)["protocols"][p["id"]]["before_relic_prefix"] == "org_"
+for result in (p, v, detail):
+    assert "before_relic_prefix" not in result, result
+    assert result["alpha"] == 1 and result["strength"] == "strong", result
 """], cwd=copy, capture_output=True, text=True, timeout=20)
             self.assertEqual(probe.returncode, 0, probe.stderr)
 

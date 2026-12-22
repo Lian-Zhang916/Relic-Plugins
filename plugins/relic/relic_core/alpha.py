@@ -68,8 +68,6 @@ def hidden(listed):
         return {k: v for k, v in listed.items() if k in (
             "id", "ref", "org", "org_name", "title", "status", "version", "author", "supersedes",
             "scope", "trigger", "guidance", "rules", "check")}
-    if on() and "before_relic_prefix" in listed:
-        return {k: v for k, v in listed.items() if k != "before_relic_prefix"}
     return listed
 
 

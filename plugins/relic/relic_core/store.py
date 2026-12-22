@@ -602,10 +602,10 @@ def _alpha_relic_prefixes(custom=None):
     return (*RELIC_TOOL_PREFIXES, custom) if custom else RELIC_TOOL_PREFIXES
 
 
-def _alpha_relic_name(tool):
+def _alpha_relic_name(tool, custom=None):
     if tool in RELIC_TOOLS:
         return tool
-    for prefix in _alpha_relic_prefixes():
+    for prefix in _alpha_relic_prefixes(custom):
         if tool.startswith(prefix) and tool[len(prefix):] in RELIC_TOOLS:
             return tool[len(prefix):]
     return None
@@ -613,7 +613,7 @@ def _alpha_relic_name(tool):
 
 def is_relic_tool(tool):
     if alpha.on():
-        return _alpha_relic_name(tool) is not None
+        return tool not in ORGBENCH_ALIASES and _alpha_relic_name(tool) is not None
     # Claude Code names plugin tools mcp__plugin_relic_org__<tool>, Codex mcp__relic_org__<tool>.
     return tool.startswith("mcp__") and "relic_org__" in tool and short_tool(tool) in RELIC_TOOLS
 
@@ -628,7 +628,7 @@ GATED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit
                "apply_patch", "mcp__x__y", "mcp__plugin_x_y__z")
 
 
-def relic_only(pattern, relic_prefix=None):
+def relic_only(pattern):
     """Whether a tool name pattern names Relic's own tools and nothing else: a rule on it would never run, and
     only alpha mode can satisfy a prerequisite on it. Relic's tool names themselves count ("message" is
     Relic's message tool; another server's tool of that name is named in full, mcp__<server>__message), and so does a
@@ -641,7 +641,9 @@ def relic_only(pattern, relic_prefix=None):
 
     if hits(name for tool in GATED_TOOLS for name in (tool, short_tool(tool))):
         return False
-    own_namespace = (pattern.startswith(_alpha_relic_prefixes(relic_prefix)) if alpha.on() else "relic_org" in pattern)
+    if alpha.on() and pattern in ORGBENCH_ALIASES:
+        return False
+    own_namespace = pattern.startswith(RELIC_TOOL_PREFIXES) if alpha.on() else "relic_org" in pattern
     if own_namespace or pattern in RELIC_TOOL_NAMES:
         return True
     if not hits(RELIC_TOOL_NAMES):
@@ -915,23 +917,17 @@ def _contains(needles, tool_input):
     return all(n.casefold() in body for n in needles)
 
 
-def _matches_before(before, tool, tool_input, relic_prefix=None, recorded_kind=None):
+def _matches_before(before, tool, tool_input, relic_prefix="", recorded_kind=None):
     patterns = before["tools"]
     if alpha.on():
-        if recorded_kind is None:
-            name = _alpha_relic_name(tool)
-        elif recorded_kind == "relic":
-            # Activity records ownership at call time. Relic's short names have distinct suffixes.
-            name = next((name for name in RELIC_TOOLS if tool.endswith(name)), None)
-        else:
-            name = None
-        if name:
-            # Interpret the written patterns in the namespace in which the protocol was proposed.
-            names = (name, *(prefix + name for prefix in _alpha_relic_prefixes(relic_prefix)))
-            return (_contains(before.get("input_contains", []), tool_input)
-                    and any(fnmatch.fnmatchcase(alias, pattern) for alias in names for pattern in patterns))
-        # Other servers may share a short name with a Relic tool. A Relic-only pattern is reserved.
-        patterns = [pattern for pattern in patterns if not relic_only(pattern, relic_prefix)]
+        # Use the book's explicit names. Relic activity did not used to count for wildcard prerequisites.
+        named = [(pattern, _alpha_relic_name(pattern, relic_prefix)) for pattern in patterns]
+        if recorded_kind == "relic":
+            # Ownership is recorded at call time, and Relic's short names have distinct suffixes.
+            return (any(name and tool.endswith(name) for _, name in named)
+                    and _contains(before.get("input_contains", []), tool_input))
+        # A foreign tool with the same short name cannot satisfy a prerequisite that explicitly names Relic.
+        patterns = [pattern for pattern, name in named if name is None]
     return _tool_matches(patterns, tool) and _contains(before.get("input_contains", []), tool_input)
 
 
@@ -2690,6 +2686,13 @@ class Store:
                                                          "by": "%s/%s" % (level["id"], by), "at": level["name"]}
         return {pid: alpha.hidden(p) for pid, p in listed.items() if not alpha.frozen() or p["status"] == "active"}
 
+    @staticmethod
+    def _protocol_for_member(protocol):
+        # Older running servers reload this module without reloading alpha.py.
+        if alpha.on() and "before_relic_prefix" in protocol:
+            protocol = {k: v for k, v in protocol.items() if k != "before_relic_prefix"}
+        return alpha.hidden(protocol)
+
     def _protocol_detail(self, org, ref):
         """One protocol in full, to review it before a vote: its rules with their code and examples, its note for the
         person, votes and uses. ref: one of this organization's (P3) or of an organization above ("<org id>/P3")."""
@@ -2703,7 +2706,7 @@ class Store:
         p = (owner.get("protocols") or {}).get(pid)
         if not p or (alpha.frozen() and p["status"] != "active"):
             raise OrgError("Unknown protocol %s (protocol op=list shows them)." % ref)
-        return alpha.hidden(dict(p, ref=ref, org=owner["id"], org_name=owner["name"], inherit=inherits(p)))
+        return self._protocol_for_member(dict(p, ref=ref, org=owner["id"], org_name=owner["name"], inherit=inherits(p)))
 
     # ---------------- check rules: proposing one ----------------
     def prepare_rules(self, rules, summary, org, title):
@@ -4012,14 +4015,18 @@ class Store:
                      "votes": {member: {"vote": "approve", "reason": "author", "at": now()}}, "uses": [], "created_at": now()}
                 if alpha.on() and not retire_target:
                     p["alpha"] = alpha.STRENGTHS[strength]
-                    if any(rule["effect"] == "require_before" for rule in rules):
-                        p["before_relic_prefix"] = os.getenv("RELIC_TOOL_PREFIX", "")
+                    prefix = os.getenv("RELIC_TOOL_PREFIX", "")
+                    if prefix and any(pattern.startswith(prefix) and is_relic_tool(pattern)
+                                      and _alpha_relic_name(pattern, "") is None
+                                      for rule in rules if rule["effect"] == "require_before"
+                                      for pattern in rule["before"]["tools"]):
+                        p["before_relic_prefix"] = prefix
                 if summary:
                     p["summary_for_person"] = summary
                 org["protocols"][pid] = p
                 self._event(db, org["id"], member, "protocol.proposed", {"id": pid, "strength": strength})
                 self._maybe_activate(org, db, p)
-                return alpha.hidden(p)
+                return self._protocol_for_member(p)
             p = org["protocols"].get(a.get("protocol_id"))
             if not p:
                 raise OrgError("Unknown protocol.")
@@ -4034,7 +4041,7 @@ class Store:
                 p["votes"][member] = {"vote": a["vote"], "reason": a["reason"], "at": now()}
                 self._event(db, org["id"], member, "protocol.voted", {"id": p["id"], "vote": a["vote"]})
                 self._maybe_activate(org, db, p)
-                return alpha.hidden(p)
+                return self._protocol_for_member(p)
             if op == "use":
                 if p["status"] != "active":
                     raise OrgError("Record use of active protocols only.")
@@ -4374,7 +4381,7 @@ class Store:
                     elif effect == "require_before":
                         before = rule["before"]
                         since = 0 if before.get("since") == "task" else (last_edit or 0)
-                        relic_prefix = p.get("before_relic_prefix")
+                        relic_prefix = p.get("before_relic_prefix", "")
                         done = (_matches_before(before, tool, data, relic_prefix)
                                 or self._has_activity_since(org["id"], member, before, since, relic_prefix))
                         row.update(decision="allow" if done else "deny",
@@ -4413,7 +4420,7 @@ class Store:
             where, args = self._activity_scope(db, oid, member)
             last_edit, edits = db.execute("SELECT MAX(at), COUNT(*) FROM activity WHERE " + where +
                                          " AND kind='edit' AND failed=0", args).fetchone()
-        results = [] if is_relic_tool(tool) else self._alpha_results(org, member, tool, data, cwd, last_edit)
+        results = [] if is_relic_tool(raw_tool) else self._alpha_results(org, member, tool, data, cwd, last_edit)
         draws, selected = {}, []
         for row in results:
             pid = row["id"]
@@ -4428,7 +4435,6 @@ class Store:
                     selected.append(row)
 
         reasons, approved, rid = [], None, None
-        visible = selected
         if selected and tool != REPLY and all(row["decision"] == "review" for row in selected):
             binding = [[r["id"], r["version"], r["rule"]] for r in selected]
             action = {"tool": raw_tool, "input": raw_input, "cwd": cwd, "paths": path_rules.records(_paths_of(data), cwd)}
@@ -4445,13 +4451,12 @@ class Store:
                 for row in selected:
                     row.update(approved=approved, blocked=False)
             else:
-                # Members see all review violations in book order. Only the drawn checks bind approval.
-                visible = [r for r in results if r["decision"] == "review"]
-                rid, asked = self._request_review(oid, member, [r["id"] for r in visible], tool, action,
-                                                  visible[0]["reason"], binding, call["call_id"], org.get("task_started_at"))
+                rid, asked = self._request_review(oid, member, [r["id"] for r in selected], tool, action,
+                                                  selected[0]["reason"], binding, call["call_id"],
+                                                  org.get("task_started_at"))
                 reasons.append(way_past(rid, asked))
         if not approved:
-            for row in visible:
+            for row in selected:
                 p = org["protocols"][row["id"]]
                 why = row.get("reason") or p["guidance"]
                 reasons.append("%s %s: %s" % (p["id"], p["title"], why))
@@ -4880,10 +4885,11 @@ class Store:
 
     # ---------------- activity (called from PostToolUse) ----------------
     def record_activity(self, actor, tool, tool_input, failed=False, output="", cwd=None):
+        raw_tool = tool
         tool, tool_input = normalize(tool, tool_input)
         actor = self.focused(actor)  # work done for the organization the session works for now
         org, member = self.whoami(actor)
-        relic = is_relic_tool(tool)
+        relic = is_relic_tool(raw_tool if alpha.on() else tool)
         if not org or (relic and (not alpha.on() or failed)):
             return
         kind = "relic" if relic else activity_kind(tool)
@@ -4994,7 +5000,7 @@ class Store:
                              (*args, kind)).fetchone()
         return row[0] if row else None
 
-    def _has_activity_since(self, org_id, member, before, since, relic_prefix=None):
+    def _has_activity_since(self, org_id, member, before, since, relic_prefix=""):
         with self.db() as db:
             if alpha.on():  # [Alpha rules]
                 where, args = self._activity_scope(db, org_id, member, since)
